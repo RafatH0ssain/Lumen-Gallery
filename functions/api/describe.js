@@ -1,26 +1,44 @@
-import { json, isRateLimited } from "../_utils.js";
+import { json, isRateLimited, isSameOriginRequest } from "../_utils.js";
 
 /**
  * GET /api/describe?id=<cma-artwork-id>
  *
  * Defense-in-depth for a keyless, no-auth endpoint:
- *   1. Cache-first: descriptions are deterministic per artwork, generated at
- *      most once ever. Cache hits cost nothing and return instantly.
- *   2. Input is a numeric CMA id, validated to exist in Cleveland's catalog
+ *   1. Same-origin check to block third-party hotlinking.
+ *   2. Edge Cache (caches.default) + KV cache-first: descriptions are
+ *      deterministic per artwork, generated at most once. Edge cache hits
+ *      cost zero KV ops and zero OpenAI calls.
+ *   3. Input is a numeric CMA id, validated to exist in Cleveland's catalog
  *      before any OpenAI call — this endpoint cannot be used as a general
  *      LLM proxy.
- *   3. Per-IP rate limit on cache misses only.
- *   4. Hard max_tokens cap here + monthly budget cap in the OpenAI dashboard.
+ *   4. Per-IP rate limit on cache misses only (fail-closed on KV errors).
+ *   5. Hard max_tokens cap here + monthly budget cap in the OpenAI dashboard.
  */
 export async function onRequestGet(context) {
   const { request, env } = context;
-  const id = new URL(request.url).searchParams.get("id") ?? "";
+
+  if (!isSameOriginRequest(request)) {
+    return json({ error: "Forbidden." }, 403);
+  }
+
+  const url = new URL(request.url);
+  const id = url.searchParams.get("id") ?? "";
 
   if (!/^\d{1,10}$/.test(id)) {
     return json({ error: "Invalid artwork id." }, 400);
   }
 
-  // 1. Cache first — the hot path for everything after first generation.
+  // 1a. Cloudflare Edge Cache first (free, zero KV ops).
+  const edgeCache = typeof caches !== "undefined" ? caches.default : null;
+  const edgeKey = new Request(`https://lumen.rafathossain.com/api/describe?id=${id}`);
+  if (edgeCache) {
+    const edgeHit = await edgeCache.match(edgeKey);
+    if (edgeHit) {
+      return edgeHit;
+    }
+  }
+
+  // 1b. KV cache second.
   // Namespaced by source: this KV may still hold `desc:<id>` entries written
   // by the AIC build, and both catalogs use bare integers over overlapping
   // ranges. Without the prefix a CMA work could inherit the note generated
@@ -29,16 +47,24 @@ export async function onRequestGet(context) {
   const cacheKey = `desc:cma:${id}`;
   const cached = await env.LUMEN_KV.get(cacheKey);
   if (cached) {
-    return new Response(cached, {
+    const resp = new Response(cached, {
       headers: {
         "content-type": "text/plain; charset=utf-8",
         "cache-control": "public, max-age=86400",
         "x-lumen-cache": "hit",
       },
     });
+    if (edgeCache) {
+      context.waitUntil(edgeCache.put(edgeKey, resp.clone()).catch(() => {}));
+    }
+    return resp;
   }
 
-  // 2. Rate limit only the expensive path.
+  if (!env.OPENAI_API_KEY) {
+    return json({ error: "Description unavailable right now." }, 503);
+  }
+
+  // 2. Rate limit only the expensive path (fail-closed on KV error).
   if (await isRateLimited(env, request, "describe", 10)) {
     return json({ error: "Too many requests. Try again in a minute." }, 429);
   }
@@ -98,7 +124,7 @@ export async function onRequestGet(context) {
   }
 
   // 4. Re-emit OpenAI's SSE as a plain text stream, accumulating the full
-  //    note so it can be written through to KV after the stream closes.
+  //    note so it can be written through to Edge Cache and KV after close.
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -136,9 +162,21 @@ export async function onRequestGet(context) {
 
   // Write-through cache after the stream completes, without blocking it.
   context.waitUntil(
-    done.then((text) =>
-      text && text.length > 40 ? env.LUMEN_KV.put(cacheKey, text) : null,
-    ),
+    done.then(async (text) => {
+      if (!text || text.length <= 40) return;
+      const tasks = [env.LUMEN_KV.put(cacheKey, text).catch(() => {})];
+      if (edgeCache) {
+        const cacheResp = new Response(text, {
+          headers: {
+            "content-type": "text/plain; charset=utf-8",
+            "cache-control": "public, max-age=86400",
+            "x-lumen-cache": "hit",
+          },
+        });
+        tasks.push(edgeCache.put(edgeKey, cacheResp).catch(() => {}));
+      }
+      await Promise.all(tasks);
+    }),
   );
 
   return new Response(transformed, {

@@ -1,32 +1,41 @@
-import { json, isRateLimited, clientIp } from "../_utils.js";
+import {
+  json,
+  isRateLimited,
+  clientIp,
+  isSameOriginRequest,
+  readJsonWithLimit,
+} from "../_utils.js";
+
+const MAX_BODY_BYTES = 8192;
+const EXPECTED_HOSTNAME = "lumen.rafathossain.com";
 
 /**
  * POST /api/contact  { name, email?, message, turnstileToken? }
  *
  * The one write endpoint with no auth, so it's the most defended:
- *   - strict shape/length validation
- *   - per-IP rate limit (3/min)
- *   - optional Cloudflare Turnstile verification (enabled by setting
- *     TURNSTILE_SECRET_KEY — becomes required once configured)
+ *   - same-origin check (Sec-Fetch-Site / Origin) before touching KV
+ *   - 8 KB raw body ceiling before JSON.parse
+ *   - strict shape/length validation & CR/LF stripping
+ *   - per-IP rate limit (3/min, fail-closed)
+ *   - Cloudflare Turnstile verification with hostname check (mandatory once
+ *     TURNSTILE_SECRET_KEY is configured)
  * Delivery: Resend email if RESEND_API_KEY is set; otherwise notes are
- * stored in KV under `contact:*` (readable via dashboard or wrangler),
- * so the form works on day one with zero third-party signups.
+ * stored in KV under `contact:*` (readable via dashboard or wrangler).
  */
 export async function onRequestPost(context) {
   const { request, env } = context;
 
-  if (await isRateLimited(env, request, "contact", 3)) {
-    return json({ error: "Too many notes at once. Try again shortly." }, 429);
+  if (!isSameOriginRequest(request)) {
+    return json({ error: "Forbidden." }, 403);
   }
 
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return json({ error: "Invalid request body." }, 400);
+  const parsed = await readJsonWithLimit(request, MAX_BODY_BYTES);
+  if (parsed.error) {
+    return json({ error: parsed.error }, parsed.status);
   }
+  const { body } = parsed;
 
-  const name = String(body.name ?? "").trim();
+  const name = String(body.name ?? "").replace(/[\r\n]+/g, " ").trim();
   const email = String(body.email ?? "").trim();
   const message = String(body.message ?? "").trim();
 
@@ -40,7 +49,12 @@ export async function onRequestPost(context) {
     return json({ error: "That email address doesn't look right." }, 400);
   }
 
-  // Turnstile: opt-in via env. Once the secret exists, tokens are mandatory.
+  if (await isRateLimited(env, request, "contact", 3)) {
+    return json({ error: "Too many notes at once. Try again shortly." }, 429);
+  }
+
+  // Turnstile: opt-in via env. Once the secret exists, tokens are mandatory
+  // and must belong to this site's hostname (in production).
   if (env.TURNSTILE_SECRET_KEY) {
     const token = String(body.turnstileToken ?? "");
     if (!token) return json({ error: "Verification required." }, 400);
@@ -57,7 +71,10 @@ export async function onRequestPost(context) {
       },
     );
     const outcome = await verify.json().catch(() => ({ success: false }));
-    if (!outcome.success) {
+    const reqHost = new URL(request.url).hostname;
+    const isLocal = reqHost === "localhost" || reqHost === "127.0.0.1";
+    const hostOk = isLocal || outcome.hostname === EXPECTED_HOSTNAME;
+    if (!outcome.success || !hostOk) {
       return json({ error: "Verification failed. Please retry." }, 400);
     }
   }

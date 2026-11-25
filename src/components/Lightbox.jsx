@@ -6,32 +6,36 @@ import { usePinchZoom } from "../hooks/usePinchZoom.js";
  * Single-tap fullscreen view. CMA has no IIIF service and so no larger
  * on-demand rendition — this reuses the same `web` file the feed already
  * showed, which means it is always warm in the browser cache and opens
- * instantly, but it will not gain detail when zoomed the way AIC's 843px
- * crop did. The `print` rendition exists but averages ~5MB, far too heavy
- * to pull on a tap.
+ * instantly.
  *
- * Pinch, drag, double-tap or scroll-wheel to zoom (usePinchZoom). The frame
- * owns the gesture via `touch-action: none`, so the picture no longer drifts
- * off when you try to pinch it.
+ * Mounted inside LightboxView only while an artwork is open so usePinchZoom's
+ * wheel listener attaches to a live frameRef node.
  */
-export default function Lightbox({ art, onClose }) {
+function LightboxView({ art, onClose }) {
   const closeRef = useRef(null);
   const { frameRef, imgRef, zoomed, reset, handlers } = usePinchZoom();
 
   useEffect(() => {
-    if (!art) return;
+    const prevFocus = document.activeElement;
     reset();
-    const onKey = (e) => e.key === "Escape" && onClose();
+    const onKey = (e) => {
+      if (e.key === "Escape") {
+        onClose();
+      } else if (e.key === "Tab") {
+        // Close button is the sole focusable control inside the lightbox.
+        e.preventDefault();
+        closeRef.current?.focus();
+      }
+    };
     document.addEventListener("keydown", onKey);
     document.documentElement.style.overflow = "hidden"; // freeze snap scroll
     closeRef.current?.focus();
     return () => {
       document.removeEventListener("keydown", onKey);
       document.documentElement.style.overflow = "";
+      if (prevFocus instanceof HTMLElement) prevFocus.focus();
     };
-  }, [art, onClose, reset]);
-
-  if (!art) return null;
+  }, [art.id, onClose, reset]);
 
   return (
     <div
@@ -78,7 +82,7 @@ export default function Lightbox({ art, onClose }) {
           {art.title}
         </h2>
         {art.date_display && (
-          <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-black/60 mt-1">
+          <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-black/70 mt-1">
             {art.date_display}
           </p>
         )}
@@ -90,6 +94,7 @@ export default function Lightbox({ art, onClose }) {
 
       <button
         ref={closeRef}
+        type="button"
         onClick={onClose}
         aria-label="Close enlarged view"
         className="absolute top-4 right-4 h-11 w-11 border-2 border-paper bg-red text-paper text-xl font-bold leading-none hover:bg-paper hover:text-ink transition-colors"
@@ -98,4 +103,9 @@ export default function Lightbox({ art, onClose }) {
       </button>
     </div>
   );
+}
+
+export default function Lightbox({ art, onClose }) {
+  if (!art) return null;
+  return <LightboxView art={art} onClose={onClose} />;
 }

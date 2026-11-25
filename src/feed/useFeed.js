@@ -9,11 +9,17 @@ import {
 
 const PREFETCH_THRESHOLD = 8; // keep at least this many unseen cards queued
 
+function initialBootType() {
+  const firstKey = window.__lumenBoot?.visitedPages?.values?.().next?.().value;
+  return typeof firstKey === "string" ? firstKey.split(":")[0] : null;
+}
+
 export function useFeed() {
   const [state, dispatch] = useReducer(feedReducer, initialFeedState);
   // index.html fires the first explore request before the bundle arrives
   // (LCP); adopt its visited-pages set and consume its promise once here.
   const visitedPages = useRef(window.__lumenBoot?.visitedPages ?? new Set());
+  const lastType = useRef(initialBootType());
   const loading = useRef(false);
   const focusSeq = useRef(0); // invalidates in-flight genre fetches
 
@@ -23,9 +29,16 @@ export function useFeed() {
     try {
       const boot = window.__lumenBoot;
       window.__lumenBoot = null;
-      const arts =
-        (boot ? await resolveBootPage(boot) : null) ??
-        (await fetchExplorePage(visitedPages.current));
+      let arts = boot ? await resolveBootPage(boot) : null;
+      if (!arts) {
+        const result = await fetchExplorePage(
+          visitedPages.current,
+          undefined,
+          lastType.current,
+        );
+        arts = result.arts;
+        lastType.current = result.type;
+      }
       dispatch({ type: "EXPLORE_APPEND", arts });
     } catch {
       dispatch({
@@ -70,9 +83,6 @@ export function useFeed() {
       try {
         const exclude = new Set(stateRef.current.seenIds);
         exclude.add(art.id);
-        // Takes the artwork, not just the genre string: CMA needs to know
-        // which tier the genre came from to filter on the right field, and
-        // to widen through the remaining tiers if that one runs thin.
         const arts = await fetchGenreBatch(art, exclude, FOCUS_BATCH);
         if (focusSeq.current !== seq) return; // superseded by a newer tap
         dispatch({ type: "FOCUS_FILL", arts, placeholderKeys });

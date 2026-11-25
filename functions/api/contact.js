@@ -10,15 +10,15 @@ const MAX_BODY_BYTES = 8192;
 const EXPECTED_HOSTNAME = "lumen.rafathossain.com";
 
 /**
- * POST /api/contact  { name, email?, message, turnstileToken? }
+ * POST /api/contact  { name, email?, message, turnstileToken }
  *
  * The one write endpoint with no auth, so it's the most defended:
  *   - same-origin check (Sec-Fetch-Site / Origin) before touching KV
  *   - 8 KB raw body ceiling before JSON.parse
  *   - strict shape/length validation & CR/LF stripping
+ *   - Turnstile verification (fail-closed in prod, hostname check) BEFORE
+ *     burning a Free-plan KV rate-limit write
  *   - per-IP rate limit (3/min, fail-closed)
- *   - Cloudflare Turnstile verification with hostname check (mandatory once
- *     TURNSTILE_SECRET_KEY is configured)
  * Delivery: Resend email if RESEND_API_KEY is set; otherwise notes are
  * stored in KV under `contact:*` (readable via dashboard or wrangler).
  */
@@ -35,8 +35,12 @@ export async function onRequestPost(context) {
   }
   const { body } = parsed;
 
-  const name = String(body.name ?? "").replace(/[\r\n]+/g, " ").trim();
-  const email = String(body.email ?? "").trim();
+  const name = String(body.name ?? "")
+    .replace(/[\r\n]+/g, " ")
+    .trim();
+  const email = String(body.email ?? "")
+    .replace(/[\r\n]+/g, "")
+    .trim();
   const message = String(body.message ?? "").trim();
 
   if (!name || name.length > 100) {
@@ -49,15 +53,21 @@ export async function onRequestPost(context) {
     return json({ error: "That email address doesn't look right." }, 400);
   }
 
-  if (await isRateLimited(env, request, "contact", 3)) {
-    return json({ error: "Too many notes at once. Try again shortly." }, 429);
+  const reqHost = new URL(request.url).hostname;
+  const isProd = reqHost === EXPECTED_HOSTNAME;
+  const isLocal = reqHost === "localhost" || reqHost === "127.0.0.1";
+
+  // Fail closed in production if Turnstile secret is missing, and verify
+  // Turnstile before burning a KV write on rate limiting.
+  if (isProd && !env.TURNSTILE_SECRET_KEY) {
+    return json({ error: "Contact form temporarily unavailable." }, 503);
   }
 
-  // Turnstile: opt-in via env. Once the secret exists, tokens are mandatory
-  // and must belong to this site's hostname (in production).
   if (env.TURNSTILE_SECRET_KEY) {
-    const token = String(body.turnstileToken ?? "");
-    if (!token) return json({ error: "Verification required." }, 400);
+    const token = String(body.turnstileToken ?? "").trim();
+    if (!token || token.length > 4096) {
+      return json({ error: "Verification required." }, 400);
+    }
     const verify = await fetch(
       "https://challenges.cloudflare.com/turnstile/v0/siteverify",
       {
@@ -71,12 +81,14 @@ export async function onRequestPost(context) {
       },
     );
     const outcome = await verify.json().catch(() => ({ success: false }));
-    const reqHost = new URL(request.url).hostname;
-    const isLocal = reqHost === "localhost" || reqHost === "127.0.0.1";
     const hostOk = isLocal || outcome.hostname === EXPECTED_HOSTNAME;
     if (!outcome.success || !hostOk) {
       return json({ error: "Verification failed. Please retry." }, 400);
     }
+  }
+
+  if (await isRateLimited(env, request, "contact", 3)) {
+    return json({ error: "Too many notes at once. Try again shortly." }, 429);
   }
 
   const note = {
@@ -102,6 +114,7 @@ export async function onRequestPost(context) {
       }),
     });
     if (!sent.ok) {
+      console.error("Resend delivery failed:", sent.status);
       // Don't lose the note if email delivery hiccups — fall through to KV.
       await storeNote(env, note);
     }

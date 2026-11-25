@@ -2,18 +2,40 @@ import { useEffect, useRef, useState } from "react";
 import Feed from "./components/Feed.jsx";
 import ContactForm from "./components/ContactForm.jsx";
 
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), a[href], iframe, [tabindex]:not([tabindex="-1"])';
+
 function ContactSheet({ open, onClose }) {
   const panelRef = useRef(null);
 
   useEffect(() => {
     if (!open) return;
-    const onKey = (e) => e.key === "Escape" && onClose();
+    const prevFocus = document.activeElement;
+    const onKey = (e) => {
+      if (e.key === "Escape") {
+        onClose();
+        return;
+      }
+      if (e.key !== "Tab" || !panelRef.current) return;
+      const focusables = [...panelRef.current.querySelectorAll(FOCUSABLE_SELECTOR)];
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && (document.activeElement === first || document.activeElement === panelRef.current)) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
     document.addEventListener("keydown", onKey);
     document.documentElement.style.overflow = "hidden";
     panelRef.current?.focus();
     return () => {
       document.removeEventListener("keydown", onKey);
       document.documentElement.style.overflow = "";
+      if (prevFocus instanceof HTMLElement) prevFocus.focus();
     };
   }, [open, onClose]);
 
@@ -28,6 +50,7 @@ function ContactSheet({ open, onClose }) {
         className="contact-sheet absolute right-0 top-0 h-full w-full max-w-md overflow-y-auto bg-ink-soft border-l-4 border-blue px-6 py-10 shadow-[-30px_0_80px_rgba(0,0,0,0.7)]"
       >
         <button
+          type="button"
           onClick={onClose}
           aria-label="Close"
           className="absolute top-4 right-4 h-10 w-10 border-2 border-paper bg-red text-paper text-lg font-bold leading-none hover:bg-paper hover:text-ink transition-colors"
@@ -61,8 +84,8 @@ export default function App() {
   return (
     <div>
       {/* Floating gallery signage — stays out of the artwork's way. */}
-      <header className="pointer-events-none fixed top-0 inset-x-0 z-30 flex items-start justify-between px-5 py-4 bg-gradient-to-b from-ink/85 to-transparent">
-        <div>
+      <header className="pointer-events-none fixed top-0 inset-x-0 z-30 flex items-start justify-between gap-3 px-4 sm:px-5 py-4 bg-gradient-to-b from-ink/85 to-transparent">
+        <div className="min-w-0">
           <h1 className="flex items-center gap-2 font-display text-2xl font-extrabold uppercase tracking-tight leading-none">
             Lumen
             <span aria-hidden="true" className="flex gap-1">
@@ -71,13 +94,14 @@ export default function App() {
               <span className="h-3 w-3 bg-yellow" />
             </span>
           </h1>
-          <p className="text-[10px] font-semibold tracking-[0.28em] uppercase text-paper-dim mt-1.5">
+          <p className="text-[10px] font-semibold tracking-[0.16em] sm:tracking-[0.28em] uppercase text-paper-dim mt-1.5 whitespace-nowrap">
             Cleveland Museum of Art
           </p>
         </div>
         <button
+          type="button"
           onClick={() => setContactOpen(true)}
-          className="pointer-events-auto text-[11px] font-bold tracking-[0.16em] uppercase text-paper hover:bg-red border-2 border-paper hover:border-red px-4 py-2 transition-colors"
+          className="pointer-events-auto whitespace-nowrap shrink-0 text-[11px] font-bold tracking-[0.14em] sm:tracking-[0.16em] uppercase text-paper hover:bg-red border-2 border-paper hover:border-red px-3 sm:px-4 py-2 transition-colors"
         >
           Leave a note
         </button>

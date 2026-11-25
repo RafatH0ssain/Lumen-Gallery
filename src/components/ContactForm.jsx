@@ -4,9 +4,12 @@ import { useEffect, useRef, useState } from "react";
 const TURNSTILE_SITE_KEY = "0x4AAAAAAFp7yttF2cEi3OQ7";
 const TURNSTILE_SRC = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
 
+let turnstilePromise = null;
+
 function loadTurnstile() {
   if (window.turnstile) return Promise.resolve(window.turnstile);
-  return new Promise((resolve, reject) => {
+  if (turnstilePromise) return turnstilePromise;
+  turnstilePromise = new Promise((resolve, reject) => {
     let script = document.querySelector(`script[src="${TURNSTILE_SRC}"]`);
     if (!script) {
       script = document.createElement("script");
@@ -14,9 +17,28 @@ function loadTurnstile() {
       script.async = true;
       document.head.appendChild(script);
     }
-    script.addEventListener("load", () => resolve(window.turnstile));
-    script.addEventListener("error", reject);
+    script.addEventListener(
+      "load",
+      () => {
+        if (window.turnstile) {
+          resolve(window.turnstile);
+        } else {
+          turnstilePromise = null;
+          reject(new Error("Turnstile unavailable"));
+        }
+      },
+      { once: true },
+    );
+    script.addEventListener(
+      "error",
+      () => {
+        turnstilePromise = null;
+        reject(new Error("Turnstile script failed to load"));
+      },
+      { once: true },
+    );
   });
+  return turnstilePromise;
 }
 
 const inputCls =
@@ -26,6 +48,7 @@ export default function ContactForm() {
   const [fields, setFields] = useState({ name: "", email: "", message: "" });
   const [status, setStatus] = useState("idle"); // idle | sending | sent | error
   const [errorMsg, setErrorMsg] = useState("");
+  const [verifyFailed, setVerifyFailed] = useState(false);
   const [token, setToken] = useState("");
   const box = useRef(null);
   const widget = useRef(null);
@@ -35,18 +58,28 @@ export default function ContactForm() {
     loadTurnstile()
       .then((ts) => {
         if (cancelled || !box.current) return;
+        setVerifyFailed(false);
         widget.current = ts.render(box.current, {
           sitekey: TURNSTILE_SITE_KEY,
           theme: "dark",
-          callback: setToken,
+          callback: (nextToken) => {
+            setToken(nextToken);
+            setVerifyFailed(false);
+          },
           "expired-callback": () => setToken(""),
-          "error-callback": () => setToken(""),
+          "error-callback": () => {
+            setToken("");
+            setVerifyFailed(true);
+          },
         });
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setVerifyFailed(true);
+      });
     return () => {
       cancelled = true;
       if (widget.current != null) window.turnstile?.remove(widget.current);
+      widget.current = null;
     };
   }, []);
 
@@ -54,14 +87,19 @@ export default function ContactForm() {
     return (e) => setFields((f) => ({ ...f, [key]: e.target.value }));
   }
 
-  async function submit() {
+  async function submit(e) {
+    e.preventDefault();
     if (!fields.name.trim() || !fields.message.trim()) {
       setErrorMsg("Name and message are required.");
       setStatus("error");
       return;
     }
     if (!token) {
-      setErrorMsg("Please wait for the verification check to finish.");
+      setErrorMsg(
+        verifyFailed
+          ? "Verification couldn't load. Disable blockers for this site and retry."
+          : "Please wait for the verification check to finish.",
+      );
       setStatus("error");
       return;
     }
@@ -96,8 +134,11 @@ export default function ContactForm() {
     );
   }
 
+  const nameMissing = status === "error" && !fields.name.trim();
+  const messageMissing = status === "error" && !fields.message.trim();
+
   return (
-    <div className="flex flex-col gap-4 max-w-md">
+    <form onSubmit={submit} noValidate className="flex flex-col gap-4 max-w-md">
       <label className="text-[11px] font-bold uppercase tracking-[0.16em] text-paper-dim">
         Name
         <input
@@ -106,6 +147,8 @@ export default function ContactForm() {
           onChange={set("name")}
           maxLength={100}
           autoComplete="name"
+          required
+          aria-invalid={nameMissing || undefined}
         />
       </label>
       <label className="text-[11px] font-bold uppercase tracking-[0.16em] text-paper-dim">
@@ -126,10 +169,18 @@ export default function ContactForm() {
           value={fields.message}
           onChange={set("message")}
           maxLength={2000}
+          required
+          aria-invalid={messageMissing || undefined}
         />
       </label>
 
       <div ref={box} />
+
+      {verifyFailed && status !== "error" && (
+        <p className="text-yellow text-xs font-semibold" role="status">
+          Verification check failed to load. Check ad or script blockers if you can't submit.
+        </p>
+      )}
 
       {status === "error" && (
         <p className="text-red text-sm font-semibold" role="alert">
@@ -138,12 +189,12 @@ export default function ContactForm() {
       )}
 
       <button
-        onClick={submit}
+        type="submit"
         disabled={status === "sending"}
         className="w-fit bg-red text-paper border-2 border-red px-6 py-3 text-sm font-bold tracking-[0.12em] uppercase hover:bg-ink hover:text-paper disabled:opacity-50 transition-colors"
       >
         {status === "sending" ? "Sending…" : "Leave note"}
       </button>
-    </div>
+    </form>
   );
 }

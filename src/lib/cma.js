@@ -36,18 +36,11 @@ export const FIELDS = [
 export const PAGE_SIZE = 12;
 
 // CMA imposes no deep-pagination cap: verified reachable through skip=41,510,
-// the last record of the CC0-with-image corpus. This is a straight upgrade on
-// AIC, whose /artworks/search 403s past page*limit > 1,000 — the old explore
-// pool was only the first 1,000 results in relevance order. Every page of a
-// type's pool is reachable here, so random pages are genuinely random.
-
-// The only types the gallery hangs. CMA's catalogue also contains ceramics,
-// armour, furniture and jewellery, which are not what this feed is for.
-// `weight` is the chance of drawing a page from that type and is deliberately
-// NOT proportional to `total`: Print outnumbers everything else combined, and
-// tiny pools like Tapestry would repeat constantly if drawn proportionally.
-// `total` is seeded from a live count (2026-10-03) and re-synced per response.
-const CLASSIC_TYPES = [
+// the last record of the CC0-with-image corpus.
+// The only types the gallery hangs — leaving out ceramics, armour, furniture
+// and jewellery. `weight` is hand-set rather than proportional to `total` so
+// Print doesn't dominate the wall. `total` is seeded and re-synced per response.
+export const CLASSIC_TYPES = [
   { type: "Painting", weight: 30, total: 3955 },
   { type: "Print", weight: 20, total: 10825 },
   { type: "Drawing", weight: 15, total: 1995 },
@@ -57,53 +50,161 @@ const CLASSIC_TYPES = [
   { type: "Tapestry", weight: 3, total: 58 },
 ];
 
-// lazy: a type whose pool is only a few pages deep (Tapestry ~5, Portrait
-// Miniature ~14) can be drawn often enough in a very long session to re-serve
-// a page it has already shown. The reducer dedupes those works away, so the
-// cost is one wasted request, not a duplicate card. Mosaic was dropped from
-// the table outright because its 6 works are a single page — a second draw
-// could never add anything. Upgrade path if this ever bites: track visited
-// pages per type and re-draw a different type once a pool is exhausted.
+// Exclude blank or text-only manuscript folios that read like filler cards.
+const EXCLUDED_TITLE_RE = /\b(text page|blank)\b/i;
+
+// Match multi-folio / series titles so a contiguous CMA page doesn't hang
+// 10 pages from the same manuscript or album back to back.
+const SERIES_PREFIX_RE = /^(?:page|folio|leaf|plate|sheet|illustration)\s+from\s+/i;
+
+export function isExcludedTitle(title) {
+  return typeof title === "string" && EXCLUDED_TITLE_RE.test(title);
+}
+
+export function seriesKeyOf(art) {
+  const title = (art?.title ?? "").trim();
+  if (!title) return null;
+  const colonIdx = title.indexOf(":");
+  if (colonIdx > 4) {
+    return title.slice(0, colonIdx).trim().toLowerCase();
+  }
+  if (SERIES_PREFIX_RE.test(title)) {
+    const base = title.replace(/\s*\([^)]*\)\s*$/, "").trim().toLowerCase();
+    return base || null;
+  }
+  return null;
+}
+
+/**
+ * Deduplicate/cap series clusters within a batch and shuffle so contiguous
+ * CMA accession runs (manuscripts, sketchbooks, print albums) don't appear
+ * back to back. Keeps index 0 pinned when `preserveFirst` is true so the
+ * boot-time LCP preload in index.html still matches the first card.
+ */
+export function declutterBatch(
+  arts,
+  { preserveFirst = false, maxPerSeries = 1, rng = Math.random } = {},
+) {
+  if (!arts.length) return [];
+
+  const capSeries = (cap) => {
+    const counts = new Map();
+    const kept = [];
+    for (const art of arts) {
+      const key = seriesKeyOf(art);
+      if (key) {
+        const n = counts.get(key) ?? 0;
+        if (n >= cap) continue;
+        counts.set(key, n + 1);
+      }
+      kept.push(art);
+    }
+    return kept;
+  };
+
+  let filtered = capSeries(maxPerSeries);
+  // If a batch was almost entirely one series, relax cap slightly rather than
+  // collapsing to a single card.
+  if (filtered.length < 4 && arts.length >= 4 && maxPerSeries < 2) {
+    filtered = capSeries(2);
+  }
+
+  const head = preserveFirst ? [filtered[0]] : [];
+  const rest = preserveFirst ? filtered.slice(1) : [...filtered];
+
+  // Fisher-Yates shuffle on the movable tail.
+  for (let i = rest.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [rest[i], rest[j]] = [rest[j], rest[i]];
+  }
+
+  // Soft de-adjacency: avoid two works by the same named artist back to back.
+  const ordered = [...head, ...rest];
+  for (let i = 1; i < ordered.length; i++) {
+    const prevArtist = ordered[i - 1].artist_display;
+    if (
+      prevArtist &&
+      prevArtist !== "Maker unrecorded" &&
+      ordered[i].artist_display === prevArtist
+    ) {
+      const swapIdx = ordered.findIndex(
+        (candidate, idx) => idx > i && candidate.artist_display !== prevArtist,
+      );
+      if (swapIdx !== -1) {
+        [ordered[i], ordered[swapIdx]] = [ordered[swapIdx], ordered[i]];
+      }
+    }
+  }
+
+  return ordered;
+}
 
 /**
  * CMA accepts exactly ONE `type` per request — repeating the param keeps only
- * the last, and comma or pipe lists return nothing. So diversity has to come
- * from choosing the type first, then the page, rather than from one query
- * spanning several types.
+ * the last, and comma or pipe lists return nothing. Avoid repeating the
+ * immediately previous type so consecutive batches vary across mediums.
  */
-function pickType() {
-  const sum = CLASSIC_TYPES.reduce((n, t) => n + t.weight, 0);
+function pickType(avoidType = null) {
+  const pool =
+    avoidType && CLASSIC_TYPES.length > 1
+      ? CLASSIC_TYPES.filter((t) => t.type !== avoidType)
+      : CLASSIC_TYPES;
+  const sum = pool.reduce((n, t) => n + t.weight, 0);
   let r = Math.random() * sum;
-  for (const t of CLASSIC_TYPES) if ((r -= t.weight) < 0) return t;
-  return CLASSIC_TYPES[0];
+  for (const t of pool) if ((r -= t.weight) < 0) return t;
+  return pool[0];
+}
+
+/**
+ * Pick an unvisited page within `type`'s own pool, counting only visited
+ * pages belonging to `type` rather than global visitedPages.size.
+ */
+export function pickUnvisitedPage(
+  type,
+  maxPage,
+  visitedPages,
+  rng = Math.random,
+) {
+  const prefix = `${type}:`;
+  let visitedForType = 0;
+  for (const k of visitedPages) {
+    if (k.startsWith(prefix)) visitedForType++;
+  }
+
+  if (visitedForType >= maxPage) {
+    return Math.floor(rng() * maxPage);
+  }
+
+  // For small pools or mostly-visited pools, sample directly from remaining pages.
+  if (maxPage <= 64 || visitedForType > maxPage * 0.6) {
+    const remaining = [];
+    for (let p = 0; p < maxPage; p++) {
+      if (!visitedPages.has(`${prefix}${p}`)) remaining.push(p);
+    }
+    if (remaining.length) {
+      return remaining[Math.floor(rng() * remaining.length)];
+    }
+  }
+
+  let page;
+  let guard = 0;
+  do {
+    page = Math.floor(rng() * maxPage);
+    guard++;
+  } while (visitedPages.has(`${prefix}${page}`) && guard < 100);
+  return page;
 }
 
 /**
  * CMA serves three fixed renditions per work — `web` (~900px, ~400KB),
- * `print` (~3400px, ~5MB) and `full` (.tif, often >100MB). There is no IIIF
- * service, so unlike AIC we cannot request an exact pixel width.
- *
- * COMPROMISE: `feedImageWidth()` is gone, along with the srcset/sizes tuning
- * it fed. `web` is the only usable rendition — heavier than the 843px IIIF
- * crop we used to request, but the alternatives are 10x and 250x larger.
- * Long-scroll bytes go up; there is no lever to fix it here.
+ * `print` (~3400px, ~5MB) and `full` (.tif, often >100MB).
  */
 export function imageUrl(art) {
   return art.image;
 }
 
 /**
- * The genre hierarchy, remapped.
- *
- * AIC gave us Style > Subject > Classification. CMA has no art-historical
- * style field and no subject field at all, so the closest honest mapping by
- * descending specificity is:
- *
- *     culture   ("Italy", "Egypt, Byzantine period")  ← was Style
- *     technique ("oil on canvas")                     ← was Subject
- *     type      ("Painting", "Drawing")               ← was Classification
- *
- * Extraction walks that order, exactly as `genreOf` did before.
+ * The genre hierarchy: Culture > Technique > Type.
  */
 export function genreOf(art) {
   if (art.culture) return art.culture;
@@ -112,8 +213,6 @@ export function genreOf(art) {
   return null;
 }
 
-// Which API filter to query for a genre taken from a given artwork — the
-// retrieval half of the hierarchy above.
 function genreFieldOf(art) {
   if (art.culture) return "culture";
   if (art.technique) return "technique";
@@ -121,9 +220,9 @@ function genreFieldOf(art) {
   return null;
 }
 
-function normalize(records) {
+export function normalize(records) {
   return records
-    .filter((a) => a?.images?.web?.url)
+    .filter((a) => a?.images?.web?.url && !isExcludedTitle(a.title))
     .map((a) => {
       const web = a.images.web;
       const w = Number(web.width);
@@ -131,9 +230,6 @@ function normalize(records) {
       return {
         id: a.id,
         title: a.title || "Untitled",
-        // creators[0].description reads "Paolo Veronese (Italian, 1528–1588)"
-        // — the same shape AIC's artist_display had. Some records (ancient,
-        // anonymous) have no creator at all; fall back to culture.
         artist_display:
           a.creators?.[0]?.description ||
           (Array.isArray(a.culture) ? a.culture[0] : a.culture) ||
@@ -141,11 +237,7 @@ function normalize(records) {
         date_display: a.creation_date || "",
         medium_display: a.technique || "",
         image: web.url,
-        // Known before paint, so the frame reserves its box and CLS stays 0.
         aspect: w && h ? w / h : 4 / 5,
-        // CMA has no LQIP/base64 placeholder equivalent. ArtCard's ambient
-        // wash now reuses `image` (same URL, so it costs no extra request)
-        // and the frame falls back to its flat ink-soft background.
         culture: Array.isArray(a.culture) ? a.culture[0] : a.culture || null,
         technique: a.technique || null,
         type: a.type || null,
@@ -170,15 +262,18 @@ async function request(params, signal) {
 
 /**
  * Consume the boot-time explore fetch fired inline in index.html (which
- * duplicates the explore query — keep the two in sync). Returns normalized
- * arts, or null so the caller falls back to a regular fetch.
+ * duplicates the explore query — keep the two in sync). Preserves index 0
+ * if it matches the preloaded LCP image while de-clustering/shuffling the rest.
  */
 export async function resolveBootPage(boot) {
   try {
     const res = await boot.firstPage;
     if (!res?.ok) return null;
     const json = await res.json();
-    const arts = normalize(json.data ?? []);
+    const raw = json.data ?? [];
+    const firstRaw = raw.find((a) => a?.images?.web?.url);
+    const preserveFirst = Boolean(firstRaw && !isExcludedTitle(firstRaw.title));
+    const arts = declutterBatch(normalize(raw), { preserveFirst });
     return arts.length ? arts : null;
   } catch {
     return null;
@@ -187,87 +282,58 @@ export async function resolveBootPage(boot) {
 
 /**
  * EXPLORE mode: a pseudo-random page of CC0 works with images, drawn from
- * anywhere within one randomly chosen fine-art type.
+ * one randomly chosen fine-art type (avoiding `avoidType`). If blank/series
+ * filtering leaves a thin batch (< 4 works), draws a second distinct type and
+ * merges so the runway stays rich and varied.
  */
-export async function fetchExplorePage(visitedPages, signal) {
-  const entry = pickType();
-  const maxPage = Math.max(1, Math.floor(entry.total / PAGE_SIZE));
-  // Page 5 of Painting and page 5 of Print are different works, so the dedupe
-  // key has to carry the type — a bare page number would let the same offset
-  // of two different pools count as a repeat.
-  const keyOf = (page) => `${entry.type}:${page}`;
+export async function fetchExplorePage(visitedPages, signal, avoidType = null) {
+  const combined = [];
+  const seen = new Set();
+  let lastType = avoidType;
 
-  let page;
-  do {
-    page = Math.floor(Math.random() * maxPage);
-  } while (visitedPages.has(keyOf(page)) && visitedPages.size < maxPage);
-  visitedPages.add(keyOf(page));
+  for (let attempt = 0; attempt < 2 && combined.length < 4; attempt++) {
+    const entry = pickType(lastType);
+    lastType = entry.type;
+    const maxPage = Math.max(1, Math.floor(entry.total / PAGE_SIZE));
+    const page = pickUnvisitedPage(entry.type, maxPage, visitedPages);
+    visitedPages.add(`${entry.type}:${page}`);
 
-  const { arts, total } = await request(
-    { type: entry.type, skip: page * PAGE_SIZE, limit: PAGE_SIZE },
-    signal,
-  );
-  // The seed is only a guess about how deep this type runs; the response knows
-  // for sure, and the two filters above can change it between visits.
-  if (total) entry.total = total;
-  return arts;
+    const { arts, total } = await request(
+      { type: entry.type, skip: page * PAGE_SIZE, limit: PAGE_SIZE },
+      signal,
+    );
+    if (total) entry.total = total;
+
+    for (const a of declutterBatch(arts)) {
+      if (!seen.has(a.id)) {
+        seen.add(a.id);
+        combined.push(a);
+      }
+    }
+  }
+
+  return { arts: declutterBatch(combined), type: lastType };
 }
 
-// How many works each genre filter matches, learned from the first query for
-// that genre. Needed because a blind random offset overshoots narrow genres:
-// "Turkey (Iznik), Ottoman Period" has 10 works, so a skip of 15/30/45 returns
-// nothing and the tap silently falls through to a broader tier — or produces
-// no batch at all. Bounded by the number of distinct genres a session sees.
 const genreTotals = new Map();
 
 /**
  * FOCUSED mode: same-genre works for the double-tapped artwork.
- *
- * COMPROMISE: AIC let us express the hierarchy as Elasticsearch `should`
- * boosts (4/2/1) inside one weighted query. CMA's API offers plain field
- * filters with no scoring control, so the identical priority is expressed as
- * an ordered cascade instead: query the artwork's own tier, and widen to the
- * next tier ONLY if that tier returns nothing usable. Widening on a merely
- * thin result would put works on the wall that don't belong to the genre the
- * "Now hanging" banner is naming, so a short honest batch beats a padded one
- * — the reducer already sizes the focus batch from what it actually receives.
- *
- * One request per tap: the first query for a genre runs at offset 0 and
- * records its total, and later taps on that same genre randomise the offset
- * within the range that total proves is real.
- *
- * Note that CMA's filters are tokenised rather than exact, which works in our
- * favour: the collection labels the same culture inconsistently, so filtering
- * on "Turkey (Iznik), Ottoman Period" also returns works catalogued as
- * "Turkey, Iznik, Ottoman period (1299–1922)". Do not "fix" this by demanding
- * an exact string match — it would fragment genres that belong together.
  */
 export async function fetchGenreBatch(art, excludeIds, count, signal) {
   const primary = genreFieldOf(art);
   if (!primary) return [];
 
-  // The artwork's own tier first, then successively broader ones.
   const tiers = ["culture", "technique", "type"];
   const order = [primary, ...tiers.filter((t) => t !== primary)];
 
   const taken = new Set(excludeIds);
-  const window = count + 10; // headroom for dedupe against the current feed
+  const window = count + 10;
 
   for (const field of order) {
     const value = art[field];
     if (!value) continue;
 
-    // "Italy" or "woodcut" match the whole catalogue, ceramics and armour
-    // included, so a focused batch could hang a pot next to the painting that
-    // named the genre. ANDing the anchor's own type closes that hole, and the
-    // filters narrow together rather than multiply out. On the `type` tier this
-    // is the same value the field already carries, so it collapses to one param
-    // rather than sending `type` twice — which CMA resolves by keeping only
-    // the last.
-
-    // Only randomise within a range a previous query proved exists. The key
-    // has to include the type: the same culture constrained to Painting and the
-    // same culture unconstrained are different pools with different totals.
     const known = genreTotals.get(`${field}:${value}:${art.type ?? ""}`);
     const maxSkip = known === undefined ? 0 : Math.max(0, known - window);
     const skip = maxSkip > 0 ? Math.floor(Math.random() * (maxSkip + 1)) : 0;
@@ -279,7 +345,7 @@ export async function fetchGenreBatch(art, excludeIds, count, signal) {
     genreTotals.set(`${field}:${value}:${art.type ?? ""}`, total);
 
     const collected = [];
-    for (const a of arts) {
+    for (const a of declutterBatch(arts, { maxPerSeries: 2 })) {
       if (taken.has(a.id)) continue;
       taken.add(a.id);
       collected.push(a);

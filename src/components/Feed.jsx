@@ -41,7 +41,7 @@ export default function Feed() {
         <div
           role="status"
           key={state.focus.genre}
-          className="genre-banner fixed top-14 sm:top-3 left-1/2 z-20 w-max max-w-[85vw] truncate bg-ink border-2 border-yellow px-4 py-1.5 text-xs font-bold tracking-[0.18em] uppercase text-yellow"
+          className="genre-banner fixed top-[74px] sm:top-3 left-1/2 z-20 w-max max-w-[85vw] truncate bg-ink border-2 border-yellow px-4 py-1.5 text-xs font-bold tracking-[0.18em] uppercase text-yellow"
         >
           Now hanging · {state.focus.genre}
         </div>
@@ -56,7 +56,6 @@ export default function Feed() {
           <ArtCard
             key={item.art.id}
             art={item.art}
-            number={i + 1}
             focusGenre={item.focusGenre}
             onFocusRequest={focusGenre}
             onScrolledPast={markSeen}
@@ -81,7 +80,7 @@ export default function Feed() {
       {state.error && (
         <p className="text-center text-red font-semibold uppercase tracking-wide py-8" role="alert">
           {state.error}{" "}
-          <button onClick={loadMore} className="underline text-paper">
+          <button type="button" onClick={loadMore} className="underline text-paper">
             Retry
           </button>
         </p>

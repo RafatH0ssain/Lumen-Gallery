@@ -7,9 +7,9 @@
    yellow are the whole accent language; paper-white is the wall label.
 --------------------------------------------------------------------------- */
 
-/* Metric-matched local fallback: Archivo loads async (see index.html); this
-   keeps fallback text at Archivo's layout metrics so the font swap causes no
-   layout shift. Values measured in Chrome against the real face. */
+/* Metric-matched local fallback: Archivo Variable is self-hosted via
+   @fontsource-variable/archivo with font-display: swap; this keeps fallback
+   text at Archivo's layout metrics so the swap causes zero layout shift. */
 @font-face {
   font-family: "Archivo Fallback";
   src: local("Arial");
@@ -30,8 +30,8 @@
 
   /* One geometric grotesk carries the whole system: body at 400–600,
      display at 800 in tight uppercase. */
-  --font-display: "Archivo", "Archivo Fallback", system-ui, sans-serif;
-  --font-body: "Archivo", "Archivo Fallback", system-ui, sans-serif;
+  --font-display: "Archivo Variable", "Archivo Fallback", system-ui, sans-serif;
+  --font-body: "Archivo Variable", "Archivo Fallback", system-ui, sans-serif;
 }
 
 html {
@@ -52,6 +52,7 @@ body {
    match the real card height exactly or snap offsets drift. */
 .art-card {
   height: 100dvh;
+  overflow: clip;
   scroll-snap-align: start;
   scroll-snap-stop: always;
   touch-action: manipulation;
@@ -62,13 +63,14 @@ body {
 }
 
 /* The stage: a definite box between the header and the placard so the
-   artwork's size can be computed before a single pixel arrives. */
+   artwork's size can be computed before a single pixel arrives. Scales
+   cleanly on shorter landscape viewports via clamp(). */
 .art-zone {
   position: absolute;
   top: 64px;
   left: 0;
   right: 0;
-  bottom: 236px;
+  bottom: clamp(185px, 28dvh, 236px);
 }
 .placard-zone {
   position: absolute;
@@ -79,8 +81,7 @@ body {
 
 /* The artwork: --ar (width/height) is set inline per work. The frame takes
    the largest box with that aspect that fits the stage — computed from CSS
-   alone, so the frame hugs the art even before the image loads and the LQIP
-   paints inside it as a background until the real pixels land.
+   alone, so the frame hugs the art even before the image loads.
    A paper mat + hard black keyline + solid offset shadow = the print look. */
 .art-frame {
   --ar: 0.8;
@@ -97,7 +98,7 @@ body {
   color: transparent; /* no alt-text flash while pixels stream in */
 }
 
-/* Ambient wash: the artwork's own LQIP, blurred wall-wide behind it —
+/* Ambient wash: the artwork's own image, blurred wall-wide behind it —
    picture-light spill, unique to every card. Dimmer here so the black
    canvas stays graphic rather than photographic. */
 .ambient {
@@ -140,6 +141,36 @@ body {
    whole label reads as one printed object. */
 .docent-note {
   border-top: 2px solid var(--color-ink);
+}
+
+/* Double-tap heart burst (pure CSS, zero runtime animation library). */
+@keyframes heart-burst {
+  0% {
+    transform: translate(-50%, -50%) scale(0) rotate(-8deg);
+    opacity: 0.9;
+  }
+  35% {
+    transform: translate(-50%, -50%) scale(1.25) rotate(0deg);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(1) rotate(0deg);
+    opacity: 0;
+  }
+}
+@keyframes heart-burst-reduced {
+  0%,
+  35% {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 0;
+  }
+}
+.heart-burst {
+  animation: heart-burst 850ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 /* First-card scroll invitation. */
@@ -252,6 +283,9 @@ body {
   *::after {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
+  }
+  .heart-burst {
+    animation-name: heart-burst-reduced;
   }
   html {
     scroll-behavior: auto;

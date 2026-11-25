@@ -1,7 +1,6 @@
-# Security headers for every page. The two script hashes are the inline LCP prefetch and the font
-# link's onload handler in index.html:
-# editing either changes its hash, and the browser blocks it until the hash here is updated
-# (the browser console prints the new hash).
+# Security headers for every static page. The script hash is the inline LCP
+# prefetch in index.html: editing that script changes its hash, and the browser
+# blocks it until the hash here is updated.
 /*
   Access-Control-Allow-Origin: https://lumen.rafathossain.com
   Strict-Transport-Security: max-age=63072000; includeSubDomains; preload
@@ -11,4 +10,8 @@
   Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
   Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Resource-Policy: same-origin
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'sha256-jWtSbiwy9JsrkfoVPno1i0jZH30twj2N6Dw42EnF3lU=' 'unsafe-hashes' 'sha256-MhtPZXr7+LpJUY5qtMutB+qWfQtMaPccfe7QXtCcEYc=' https://static.cloudflareinsights.com https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://openaccess-cdn.clevelandart.org; connect-src 'self' https://openaccess-api.clevelandart.org https://cloudflareinsights.com; frame-src https://challenges.cloudflare.com; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'sha256-jWtSbiwy9JsrkfoVPno1i0jZH30twj2N6Dw42EnF3lU=' https://static.cloudflareinsights.com https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: https://openaccess-cdn.clevelandart.org; connect-src 'self' https://openaccess-api.clevelandart.org https://cloudflareinsights.com; frame-src https://challenges.cloudflare.com; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests
+
+# Allow social-preview embeds to load the Open Graph card cross-origin.
+/og.jpg
+  Cross-Origin-Resource-Policy: cross-origin

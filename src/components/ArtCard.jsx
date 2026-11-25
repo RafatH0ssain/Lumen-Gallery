@@ -1,20 +1,8 @@
-import { lazy, memo, Suspense, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { imageUrl, genreOf } from "../lib/cma.js";
 import { useDoubleTap } from "../hooks/useDoubleTap.js";
 import DocentNote from "./DocentNote.jsx";
-
-// HeartBurst carries the motion library (~35KB gz) — the only use of it, and
-// not needed until the first double-tap. Split it out of the critical bundle
-// and warm the chunk once the main thread goes idle so that tap is instant.
-const HeartBurst = lazy(() => import("./HeartBurst.jsx"));
-const warmHeartBurst = () => {
-  const idle = () => import("./HeartBurst.jsx");
-  if ("requestIdleCallback" in window) requestIdleCallback(idle);
-  else setTimeout(idle, 2000);
-};
-// After load, not just idle: the chunk must not race the LCP image.
-if (document.readyState === "complete") warmHeartBurst();
-else window.addEventListener("load", warmHeartBurst, { once: true });
+import HeartBurst from "./HeartBurst.jsx";
 
 function ArtCard({
   art,
@@ -23,15 +11,17 @@ function ArtCard({
   onScrolledPast,
   onView,
   eager,
-  number,
 }) {
   const [heartAt, setHeartAt] = useState(null);
   // Hold the real image back until the card is within ~2.5 viewports AND the
-  // page has loaded (so upcoming artworks never contend with the LCP image);
-  // the LQIP paints inside the frame box in the meantime.
+  // page has loaded (so upcoming artworks never contend with the LCP image).
   const [showImage, setShowImage] = useState(Boolean(eager));
+  const [imgError, setImgError] = useState(false);
   // Active = mostly on screen; drives the ambient wash + placard entrance.
   const [active, setActive] = useState(false);
+  // Nearby = within ~1 viewport; keeps the blurred ambient GPU layer mounted
+  // only for visible/adjacent cards instead of the entire scroll history.
+  const [nearby, setNearby] = useState(Boolean(eager));
   const zoneRef = useRef(null);
   const cardRef = useRef(null);
   const genre = genreOf(art);
@@ -59,6 +49,18 @@ function ArtCard({
     };
   }, [showImage]);
 
+  // Track proximity to mount the blurred ambient wash only near the viewport.
+  useEffect(() => {
+    const el = cardRef.current;
+    if (!el) return;
+    const io = new IntersectionObserver(
+      ([entry]) => setNearby(entry.isIntersecting),
+      { rootMargin: "100% 0px" },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+
   // "Seen" for the engagement loop = card fully scrolled past (above
   // viewport). The same observer drives the active state for the entrance
   // animation and ambient light.
@@ -78,47 +80,31 @@ function ArtCard({
     return () => io.disconnect();
   }, [art.id, onScrolledPast]);
 
-  const { onPointerUp } = useDoubleTap(
+  const handleDoubleTap = useCallback(
     (e) => {
       // Feedback first, data second — the burst is what makes it feel instant.
-      // Coordinates are relative to the zone: the heart overlays it, since an
-      // <img> can't contain children.
       const rect = zoneRef.current.getBoundingClientRect();
       setHeartAt({ x: e.clientX - rect.left, y: e.clientY - rect.top });
       onFocusRequest(art);
     },
-    () => onView(art),
+    [art, onFocusRequest],
   );
 
-  const frameProps = {
-    className: "art-frame relative block",
-    style: {
-      "--ar": art.aspect,
-      aspectRatio: art.aspect,
-    },
-    onPointerUp,
-    onKeyDown: (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        onView(art);
-      }
-    },
-    role: "button",
-    tabIndex: 0,
-    "aria-label": `View “${art.title}” enlarged. Double-tap to see more like this.`,
-  };
+  const handleSingleTap = useCallback(() => onView(art), [art, onView]);
+  const clearHeart = useCallback(() => setHeartAt(null), []);
+
+  const tapHandlers = useDoubleTap(handleDoubleTap, handleSingleTap);
 
   return (
     <article ref={cardRef} className="art-card relative" data-active={active}>
-      {/* Ambient picture-light spill from the artwork itself. CMA has no LQIP
-          placeholder, so this reuses the same URL as the framed image — it is
-          blurred 60px at 0.22 opacity, so resolution is irrelevant, and the
-          browser serves it from cache rather than fetching twice. */}
-      {showImage && (
+      {/* Ambient picture-light spill from the artwork itself. Mounted only
+          while near the viewport to keep GPU blur and bitmap memory bounded. */}
+      {showImage && (nearby || active) && !imgError && (
         <img
           src={imageUrl(art)}
           alt=""
           aria-hidden="true"
+          decoding="async"
           className="ambient absolute inset-0 h-full w-full object-cover"
         />
       )}
@@ -128,24 +114,41 @@ function ArtCard({
         ref={zoneRef}
         className="art-zone flex items-center justify-center px-5"
       >
-        {showImage ? (
-          <img
-            {...frameProps}
-            src={imageUrl(art)}
-            alt={art.title}
-            loading={eager ? "eager" : "lazy"}
-            fetchpriority={eager ? "high" : undefined}
-            decoding="async"
-            draggable={false}
-          />
-        ) : (
-          <div {...frameProps} />
-        )}
-        {heartAt && (
-          <Suspense fallback={null}>
-            <HeartBurst at={heartAt} onDone={() => setHeartAt(null)} />
-          </Suspense>
-        )}
+        <button
+          type="button"
+          className="art-frame relative block p-0"
+          style={{
+            "--ar": art.aspect,
+            aspectRatio: art.aspect,
+          }}
+          {...tapHandlers}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              onView(art);
+            }
+          }}
+          aria-label={`View “${art.title}” enlarged. Double-tap to see more like this.`}
+        >
+          {showImage && !imgError && (
+            <img
+              src={imageUrl(art)}
+              alt={art.title}
+              loading={eager ? "eager" : "lazy"}
+              fetchpriority={eager ? "high" : undefined}
+              decoding="async"
+              draggable={false}
+              onError={() => setImgError(true)}
+              className="block h-full w-full object-cover"
+            />
+          )}
+          {imgError && (
+            <span className="flex h-full w-full items-center justify-center px-4 text-center text-[11px] font-semibold uppercase tracking-[0.18em] text-paper-dim">
+              Image unavailable
+            </span>
+          )}
+        </button>
+        {heartAt && <HeartBurst at={heartAt} onDone={clearHeart} />}
       </div>
 
       {/* The wall label — a De Stijl block: paper, hard keyline, colour edge. */}
@@ -166,23 +169,26 @@ function ArtCard({
           <p className="text-xs font-semibold uppercase tracking-wide mt-2 whitespace-pre-line opacity-80">
             {art.artist_display}
           </p>
-          <p className="text-[11px] font-medium uppercase tracking-wide mt-1 opacity-55">
+          <p className="text-[11px] font-medium uppercase tracking-wide mt-1 opacity-70">
             {art.date_display}
             {art.medium_display ? ` · ${art.medium_display}` : ""}
           </p>
 
-          <div className="flex items-center gap-4 mt-3 pt-3 docent-note">
-            <DocentNote artId={art.id} />
-            {genre && (
-              <button
-                onClick={() => onFocusRequest(art)}
-                className="text-[11px] font-bold tracking-[0.12em] uppercase text-red hover:bg-red hover:text-paper px-1 -mx-1 shrink-0 transition-colors"
-                aria-label={`More like this, from ${genre}`}
-              >
-                More like this →
-              </button>
-            )}
-          </div>
+          <DocentNote
+            artId={art.id}
+            action={
+              genre && (
+                <button
+                  type="button"
+                  onClick={() => onFocusRequest(art)}
+                  className="whitespace-nowrap text-[11px] font-bold tracking-[0.12em] uppercase text-red hover:bg-red hover:text-paper px-1 -mx-1 shrink-0 transition-colors"
+                  aria-label={`More like this, from ${genre}`}
+                >
+                  More like this →
+                </button>
+              )
+            }
+          />
         </div>
       </div>
     </article>
